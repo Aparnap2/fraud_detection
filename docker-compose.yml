@@ -1,0 +1,126 @@
+version: "3.8"
+
+services:
+  # Tier-0: Fast Gate (Go)
+  gateway:
+    image: golang:1.21-alpine
+    container_name: fraud-gateway
+    working_dir: /app
+    volumes:
+      - ./services/gateway:/app
+    ports:
+      - "8080:8080"
+    environment:
+      - REDIS_URL=redis://fraud-redis:6379
+      - DATABASE_URL=postgres://postgres:postgres@fraud-db:5432/fraud_detection
+      # Connect to existing Ollama on host machine
+      - OLLAMA_URL=http://host.docker.internal:11434
+    command: >
+      sh -c "cd /app && go mod tidy && go run main.go"
+    depends_on:
+      fraud-redis:
+        condition: service_healthy
+      fraud-db:
+        condition: service_healthy
+    networks:
+      - fraud-network
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # Tier-1: Reasoning Layer (Python)
+  agent:
+    image: python:3.12-slim
+    container_name: fraud-agent
+    working_dir: /app
+    volumes:
+      - ./services/agent:/app
+    ports:
+      - "8081:8081"
+    environment:
+      - DATABASE_URL=postgres://postgres:postgres@fraud-db:5432/fraud_detection
+      - QDRANT_URL=http://fraud-qdrant:6333
+      # Connect to existing Ollama on host machine
+      - OLLAMA_URL=http://host.docker.internal:11434
+    command: >
+      sh -c "cd /app && uv sync && uv run uvicorn main:app --host 0.0.0.0 --port 8081"
+    depends_on:
+      fraud-db:
+        condition: service_healthy
+      fraud-qdrant:
+        condition: service_healthy
+    networks:
+      - fraud-network
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8081/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # Tier-0: Feature Cache
+  fraud-redis:
+    image: redis:7
+    container_name: fraud-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - fraud-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # Tier-1: Vector DB for Behavioral Analysis
+  fraud-qdrant:
+    image: qdrant/qdrant:latest
+    container_name: fraud-qdrant
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant-data:/qdrant/storage
+    networks:
+      - fraud-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6333/dashboard"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Compliance: Audit Log
+  fraud-db:
+    image: postgres:17
+    container_name: fraud-db
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=fraud_detection
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./schema/init.sql:/docker-entrypoint-initdb.d/01-init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - fraud-network
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "fraud_detection"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+networks:
+  fraud-network:
+    driver: bridge
+
+volumes:
+  redis-data:
+  qdrant-data:
+  postgres-data:
